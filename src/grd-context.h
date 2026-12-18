@@ -44,6 +44,8 @@ GrdDBusRemoteDesktopRdpServer * grd_context_get_rdp_server_interface (GrdContext
 
 GrdDBusRemoteDesktopVncServer * grd_context_get_vnc_server_interface (GrdContext *context);
 
+GrdDBusRemoteDesktopRdpHandover * grd_context_get_rdp_handover_proxy (GrdContext *context);
+
 void grd_context_set_mutter_remote_desktop_proxy (GrdContext                 *context,
                                                   GrdDBusMutterRemoteDesktop *proxy);
 
@@ -55,6 +57,9 @@ void grd_context_set_rdp_server_interface (GrdContext                    *contex
 
 void grd_context_set_vnc_server_interface (GrdContext                    *context,
                                            GrdDBusRemoteDesktopVncServer *vnc_server_iface);
+
+void grd_context_set_rdp_handover_proxy (GrdContext                      *context,
+                                         GrdDBusRemoteDesktopRdpHandover *proxy);
 
 GrdSettings * grd_context_get_settings (GrdContext *context);
 

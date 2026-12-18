@@ -261,13 +261,27 @@ grd_get_session_id_of_sender (GDBusConnection  *connection,
 }
 
 gboolean
+grd_is_greeter_session (const char *session_id)
+{
+  g_autofree char *class = NULL;
+  int ret;
+
+  ret = sd_session_get_class (session_id, &class);
+  if (ret < 0)
+    {
+      g_warning ("Couldn't determine session class: %s", g_strerror (-ret));
+      return FALSE;
+    }
+
+  return g_strcmp0 (class, "greeter") == 0;
+}
+
+gboolean
 grd_is_remote_login (void)
 {
   g_autofree char *session_id = NULL;
-  g_autofree char *class = NULL;
   pid_t pid;
   uid_t uid;
-  int ret;
 
   pid = getpid ();
   session_id = grd_get_session_id_from_pid (pid);
@@ -283,14 +297,7 @@ grd_is_remote_login (void)
       return FALSE;
     }
 
-  ret = sd_session_get_class (session_id, &class);
-  if (ret < 0)
-    {
-      g_warning ("Couldn't determine session class: %s", g_strerror (-ret));
-      return FALSE;
-    }
-
-  return g_strcmp0 (class, "greeter") == 0 &&
+  return grd_is_greeter_session (session_id) &&
          sd_session_is_remote (session_id) == 1;
 }
 

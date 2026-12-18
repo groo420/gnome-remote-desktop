@@ -15,6 +15,9 @@
 /* Defined if VNC backend is enabled */
 #mesondefine HAVE_VNC
 
+/* Defined if FreeRDP can let another process accept Kerberos clients */
+#mesondefine HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+
 /* Path of the data dir */
 #mesondefine GRD_DATA_DIR
 

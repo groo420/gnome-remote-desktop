@@ -201,6 +201,33 @@
     </method>
 
     <!--
+        AcceptKerberosToken:
+        @token: The Kerberos token received from the redirected client
+        @reply: The token to send to the client, might be empty
+        @complete: Whether the client is authenticated
+        @security_context: The exported security context, if complete
+
+        Authenticate the redirected client with the keytab of the system
+        server, which the dst server can't read. Called for each token of the
+        client, until it is complete.
+
+        This is only possible when the client authenticated using Kerberos
+        before it was redirected, and only for the same user.
+    -->
+    <method name="AcceptKerberosToken">
+      <arg name="token" direction="in" type="ay">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true" />
+      </arg>
+      <arg name="reply" direction="out" type="ay">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true" />
+      </arg>
+      <arg name="complete" direction="out" type="b" />
+      <arg name="security_context" direction="out" type="ay">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true" />
+      </arg>
+    </method>
+
+    <!--
         HandoverIsWaiting:
 
         Property to inform the dst server that a new handover is ready to start.
