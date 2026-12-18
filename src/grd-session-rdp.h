@@ -21,6 +21,7 @@
 
 #include <gio/gio.h>
 #include <glib-object.h>
+#include <pwd.h>
 
 #include "grd-enums.h"
 #include "grd-session.h"
@@ -83,6 +84,11 @@ gboolean grd_session_rdp_send_server_redirection (GrdSessionRdp *session_rdp,
                                                   const char    *certificate);
 
 const char * grd_session_rdp_get_preauthenticated_username (GrdSessionRdp *session_rdp);
+
+struct passwd *grd_session_rdp_get_passwd_entry_for_principal (const char  *user,
+                                                               const char  *realm,
+                                                               char       **out_principal_string,
+                                                               GError     **error);
 
 GrdRdpServer *grd_session_rdp_get_server (GrdSessionRdp *session_rdp);
 

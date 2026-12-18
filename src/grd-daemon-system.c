@@ -25,6 +25,8 @@
 #include "grd-daemon-system.h"
 
 #include <gio/gunixfdlist.h>
+#include <glib-unix.h>
+#include <pwd.h>
 
 #include "grd-context.h"
 #include "grd-daemon.h"
@@ -32,6 +34,9 @@
 #include "grd-dbus-gdm.h"
 #include "grd-dbus-remote-desktop.h"
 #include "grd-private.h"
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+#include "grd-rdp-kerberos-acceptor.h"
+#endif
 #include "grd-rdp-server.h"
 #include "grd-session-rdp.h"
 #include "grd-settings.h"
@@ -68,7 +73,24 @@ typedef struct
   gboolean needs_handover;
 
   GrdDBusGdmRemoteDisplay *remote_display;
+
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+  GrdRdpKerberosAcceptor *kerberos_acceptor;
+#endif
 } GrdRemoteClient;
+
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+typedef struct
+{
+  GDBusMethodInvocation *invocation;
+  GrdRdpKerberosAcceptor *acceptor;
+  GVariant *token;
+
+  GVariant *reply;
+  gboolean complete;
+  GVariant *security_context;
+} AcceptKerberosTokenData;
+#endif
 
 struct _GrdDaemonSystem
 {
@@ -430,8 +452,17 @@ on_handle_get_system_credentials (GrdDBusRemoteDesktopRdpHandover *interface,
 
   if (!grd_settings_get_rdp_credentials (settings,
                                          &username, &password,
-                                         NULL))
-    g_assert_not_reached ();
+                                         NULL) ||
+      !username || !password)
+    {
+      g_warning ("[DaemonSystem] Can't hand over the system credentials, as "
+                 "they are not set");
+      g_dbus_method_invocation_return_error (invocation,
+                                             G_DBUS_ERROR,
+                                             G_DBUS_ERROR_IO_ERROR,
+                                             "System credentials are not set");
+      return G_DBUS_METHOD_INVOCATION_HANDLED;
+    }
 
   grd_dbus_remote_desktop_rdp_handover_complete_get_system_credentials (
     remote_client->handover_dst->interface,
@@ -441,6 +472,194 @@ on_handle_get_system_credentials (GrdDBusRemoteDesktopRdpHandover *interface,
 
   remote_client->use_system_credentials = FALSE;
 
+  return G_DBUS_METHOD_INVOCATION_HANDLED;
+}
+
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+static void
+accept_kerberos_token_data_free (AcceptKerberosTokenData *data)
+{
+  g_clear_pointer (&data->security_context, g_variant_unref);
+  g_clear_pointer (&data->reply, g_variant_unref);
+  g_clear_pointer (&data->token, g_variant_unref);
+  g_clear_object (&data->acceptor);
+  g_clear_object (&data->invocation);
+  g_free (data);
+}
+
+/*
+ * The process which gets the security context can read everything the client
+ * sends, including delegated credentials. Only hand it to the user itself or to
+ * the greeter.
+ */
+static gboolean
+is_sender_allowed_to_accept_user (GDBusMethodInvocation  *invocation,
+                                  const char             *username,
+                                  GCancellable           *cancellable,
+                                  GError                **error)
+{
+  GDBusConnection *connection =
+    g_dbus_method_invocation_get_connection (invocation);
+  const char *sender = g_dbus_method_invocation_get_sender (invocation);
+  g_autofree struct passwd *pwd = NULL;
+  g_autofree char *session_id = NULL;
+  uid_t sender_uid;
+
+  session_id = grd_get_session_id_of_sender (connection, sender, cancellable,
+                                             error);
+  if (!session_id)
+    return FALSE;
+
+  if (grd_is_greeter_session (session_id))
+    return TRUE;
+
+  if (!grd_get_uid_of_sender_sync (connection, sender, &sender_uid,
+                                   cancellable, error))
+    return FALSE;
+
+  pwd = g_unix_get_passwd_entry (username, error);
+  if (!pwd)
+    return FALSE;
+
+  if (pwd->pw_uid != sender_uid)
+    {
+      g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED,
+                   "Caller is not the user of the remote client");
+      return FALSE;
+    }
+
+  return TRUE;
+}
+
+static void
+accept_kerberos_token_in_thread (GTask        *task,
+                                 gpointer      source_object,
+                                 gpointer      task_data,
+                                 GCancellable *cancellable)
+{
+  AcceptKerberosTokenData *data = task_data;
+  GError *error = NULL;
+  const char *username;
+
+  username = grd_rdp_kerberos_acceptor_get_username (data->acceptor);
+  if (!is_sender_allowed_to_accept_user (data->invocation, username,
+                                         cancellable, &error) ||
+      !grd_rdp_kerberos_acceptor_accept (data->acceptor,
+                                         data->token,
+                                         &data->reply,
+                                         &data->complete,
+                                         &data->security_context,
+                                         &error))
+    {
+      g_task_return_error (task, error);
+      return;
+    }
+
+  g_task_return_boolean (task, TRUE);
+}
+
+static void
+on_accept_kerberos_token_finished (GObject      *source_object,
+                                   GAsyncResult *result,
+                                   gpointer      user_data)
+{
+  GrdDBusRemoteDesktopRdpHandover *interface =
+    GRD_DBUS_REMOTE_DESKTOP_RDP_HANDOVER (source_object);
+  AcceptKerberosTokenData *data = g_task_get_task_data (G_TASK (result));
+  GDBusMethodInvocation *invocation = g_steal_pointer (&data->invocation);
+  g_autoptr (GError) error = NULL;
+
+  if (!g_task_propagate_boolean (G_TASK (result), &error))
+    {
+      g_warning ("[DaemonSystem] Failed to accept Kerberos client: %s",
+                 error->message);
+      g_dbus_method_invocation_return_error_literal (invocation,
+                                                     G_DBUS_ERROR,
+                                                     G_DBUS_ERROR_ACCESS_DENIED,
+                                                     "Failed to accept "
+                                                     "Kerberos client");
+      return;
+    }
+
+  g_debug ("[DaemonSystem] Processed Kerberos token, client is %s",
+           data->complete ? "authenticated" : "not yet authenticated");
+
+  grd_dbus_remote_desktop_rdp_handover_complete_accept_kerberos_token (
+    interface,
+    invocation,
+    data->reply,
+    data->complete,
+    data->security_context);
+}
+
+static void
+renew_kerberos_acceptor (GrdRemoteClient *remote_client,
+                         gboolean         requested_rdstls)
+{
+  GrdDaemon *daemon = GRD_DAEMON (remote_client->daemon_system);
+  GrdContext *context = grd_daemon_get_context (daemon);
+  GrdSettings *settings = grd_context_get_settings (context);
+  g_autofree char *keytab = NULL;
+  GrdRdpAuthMethods auth_methods = 0;
+
+  g_clear_object (&remote_client->kerberos_acceptor);
+
+  if (!remote_client->preauthenticated_user || requested_rdstls)
+    return;
+
+  g_object_get (G_OBJECT (settings),
+                "rdp-auth-methods", &auth_methods,
+                "rdp-kerberos-keytab", &keytab,
+                NULL);
+  if (!(auth_methods & GRD_RDP_AUTH_METHOD_KERBEROS) || !keytab)
+    return;
+
+  remote_client->kerberos_acceptor =
+    grd_rdp_kerberos_acceptor_new (keytab,
+                                   remote_client->preauthenticated_user);
+}
+#endif /* HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK */
+
+static gboolean
+on_handle_accept_kerberos_token (GrdDBusRemoteDesktopRdpHandover *interface,
+                                 GDBusMethodInvocation           *invocation,
+                                 GVariant                        *token,
+                                 GrdRemoteClient                 *remote_client)
+{
+  g_assert (interface == remote_client->handover_dst->interface);
+
+  g_debug ("[DaemonSystem] At: %s, received AcceptKerberosToken call",
+           remote_client->handover_dst->object_path);
+
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+  if (remote_client->kerberos_acceptor)
+    {
+      GCancellable *cancellable =
+        grd_daemon_get_cancellable (GRD_DAEMON (remote_client->daemon_system));
+      AcceptKerberosTokenData *data;
+      g_autoptr (GTask) task = NULL;
+
+      data = g_new0 (AcceptKerberosTokenData, 1);
+      data->invocation = invocation;
+      data->acceptor = g_object_ref (remote_client->kerberos_acceptor);
+      data->token = g_variant_ref (token);
+
+      /* The remote client might be gone when the task finishes */
+      task = g_task_new (interface, cancellable,
+                         on_accept_kerberos_token_finished, NULL);
+      g_task_set_task_data (task, data,
+                            (GDestroyNotify) accept_kerberos_token_data_free);
+      g_task_run_in_thread (task, accept_kerberos_token_in_thread);
+
+      return G_DBUS_METHOD_INVOCATION_HANDLED;
+    }
+#endif /* HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK */
+
+  g_dbus_method_invocation_return_error (invocation,
+                                         G_DBUS_ERROR,
+                                         G_DBUS_ERROR_ACCESS_DENIED,
+                                         "This handover daemon isn't allowed "
+                                         "to accept a Kerberos client");
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
 
@@ -477,6 +696,8 @@ handover_iface_new (const char      *session_id,
                     G_CALLBACK (on_handle_take_client), remote_client);
   g_signal_connect (handover->interface, "handle-get-system-credentials",
                     G_CALLBACK (on_handle_get_system_credentials), remote_client);
+  g_signal_connect (handover->interface, "handle-accept-kerberos-token",
+                    G_CALLBACK (on_handle_accept_kerberos_token), remote_client);
 
   grd_dbus_remote_desktop_rdp_handover_set_handover_is_waiting (
     handover->interface, remote_client->needs_handover);
@@ -543,6 +764,9 @@ grd_remote_client_free (GrdRemoteClient *remote_client)
   g_clear_pointer (&remote_client->id, g_free);
   g_clear_pointer (&remote_client->hostname, g_free);
   g_clear_pointer (&remote_client->preauthenticated_user, g_free);
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+  g_clear_object (&remote_client->kerberos_acceptor);
+#endif
   g_clear_object (&remote_client->socket_connection);
   unregister_handover_iface (remote_client, remote_client->handover_src);
   unregister_handover_iface (remote_client, remote_client->handover_dst);
@@ -694,8 +918,15 @@ on_incoming_redirected_connection (GrdRdpServer      *rdp_server,
     }
 
   remote_client->socket_connection = g_object_ref (connection);
+
+  /* A client which used Kerberos authenticates the same way again, it doesn't
+   * know the system credentials */
   remote_client->use_system_credentials = remote_client->is_client_mstsc &&
-                                          !requested_rdstls;
+                                          !requested_rdstls &&
+                                          !remote_client->preauthenticated_user;
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+  renew_kerberos_acceptor (remote_client, requested_rdstls);
+#endif
 
   g_debug ("[DaemonSystem] At: %s, emitting TakeClientReady signal",
            remote_client->handover_dst->object_path);
@@ -987,6 +1218,9 @@ steal_handover_from_client (GrdRemoteClient *new_remote_client,
   g_signal_handlers_disconnect_by_func (handover->interface,
                                         G_CALLBACK (on_handle_get_system_credentials),
                                         old_remote_client);
+  g_signal_handlers_disconnect_by_func (handover->interface,
+                                        G_CALLBACK (on_handle_accept_kerberos_token),
+                                        old_remote_client);
 
   g_signal_connect (handover->interface, "g-authorize-method",
                     G_CALLBACK (on_authorize_handover_method),
@@ -999,6 +1233,9 @@ steal_handover_from_client (GrdRemoteClient *new_remote_client,
                     new_remote_client);
   g_signal_connect (handover->interface, "handle-get-system-credentials",
                     G_CALLBACK (on_handle_get_system_credentials),
+                    new_remote_client);
+  g_signal_connect (handover->interface, "handle-accept-kerberos-token",
+                    G_CALLBACK (on_handle_accept_kerberos_token),
                     new_remote_client);
 
   g_clear_pointer (&new_remote_client->handover_src, handover_iface_free);

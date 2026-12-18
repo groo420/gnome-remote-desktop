@@ -106,6 +106,13 @@ struct _GrdSessionRdp
 
   struct
   {
+    GrdDBusRemoteDesktopRdpHandover *proxy;
+    GCancellable *cancellable;
+    gboolean has_started;
+  } kerberos_handover;
+
+  struct
+  {
     uid_t uid;
     char *username;
     gboolean has_authenticated_user;
@@ -1003,10 +1010,11 @@ get_effective_auth_method (rdpContext *rdp_context)
   return auth_method;
 }
 
-static struct passwd *
-get_pwd_entry_from_auth_identity (const SecPkgContext_AuthIdentity  *auth_identity,
-                                  char                             **out_principal_string,
-                                  GError                           **error)
+struct passwd *
+grd_session_rdp_get_passwd_entry_for_principal (const char  *user,
+                                                const char  *realm,
+                                                char       **out_principal_string,
+                                                GError     **error)
 {
   krb5_error_code kret;
   g_autofree char *principal_string = NULL;
@@ -1024,9 +1032,7 @@ get_pwd_entry_from_auth_identity (const SecPkgContext_AuthIdentity  *auth_identi
       goto err;
     }
 
-  principal_string = g_strdup_printf ("%s@%s",
-                                      auth_identity->User,
-                                      auth_identity->Domain);
+  principal_string = g_strdup_printf ("%s@%s", user, realm);
 
   kret = krb5_parse_name (krb5_context, principal_string, &principal);
   if (kret)
@@ -1085,9 +1091,10 @@ is_auth_identity_current_user (const SecPkgContext_AuthIdentity *auth_identity)
   g_autofree char *principal_string = NULL;
   uid_t current_uid;
 
-  pwd = get_pwd_entry_from_auth_identity (auth_identity,
-                                          &principal_string,
-                                          &error);
+  pwd = grd_session_rdp_get_passwd_entry_for_principal (auth_identity->User,
+                                                        auth_identity->Domain,
+                                                        &principal_string,
+                                                        &error);
   if (!pwd)
     {
       if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_FAILED))
@@ -1122,9 +1129,10 @@ populate_pre_authenticated_user (GrdSessionRdp                     *session_rdp,
   g_autofree struct passwd *pwd = NULL;
   g_autofree char *principal_string = NULL;
 
-  pwd = get_pwd_entry_from_auth_identity (auth_identity,
-                                          &principal_string,
-                                          error);
+  pwd = grd_session_rdp_get_passwd_entry_for_principal (auth_identity->User,
+                                                        auth_identity->Domain,
+                                                        &principal_string,
+                                                        error);
   if (!pwd)
     {
       g_prefix_error (error, "Failed to get passwd entry: ");
@@ -1522,6 +1530,80 @@ rdp_peer_context_new (freerdp_peer   *peer,
   return TRUE;
 }
 
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+/*
+ * The keytab isn't readable for a handover daemon, so let the system daemon
+ * process the Kerberos tokens of the client. Runs in the socket thread.
+ */
+static SECURITY_STATUS
+rdp_peer_accept_kerberos_token (void            *user_data,
+                                BOOL             is_first_token,
+                                const SecBuffer *token,
+                                SecBuffer       *reply,
+                                SecBuffer       *security_context)
+{
+  freerdp_peer *peer = user_data;
+  RdpPeerContext *rdp_peer_context = (RdpPeerContext *) peer->context;
+  GrdSessionRdp *session_rdp = rdp_peer_context->session_rdp;
+  g_autoptr (GVariant) reply_variant = NULL;
+  g_autoptr (GVariant) security_context_variant = NULL;
+  g_autoptr (GError) error = NULL;
+  gboolean complete = FALSE;
+  const void *data;
+  size_t size = 0;
+
+  /* The system daemon only accepts a single authentication attempt */
+  if (is_first_token == session_rdp->kerberos_handover.has_started)
+    return SEC_E_INVALID_TOKEN;
+  session_rdp->kerberos_handover.has_started = TRUE;
+
+  g_debug ("[RDP] Forwarding Kerberos token to the system daemon");
+
+  if (!grd_dbus_remote_desktop_rdp_handover_call_accept_kerberos_token_sync (
+         session_rdp->kerberos_handover.proxy,
+         g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                                    token->pvBuffer, token->cbBuffer, 1),
+         &reply_variant,
+         &complete,
+         &security_context_variant,
+         session_rdp->kerberos_handover.cancellable,
+         &error))
+    {
+      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        {
+          g_warning ("[RDP] System daemon didn't accept the Kerberos token: %s",
+                     error->message);
+        }
+      return SEC_E_LOGON_DENIED;
+    }
+
+  data = g_variant_get_fixed_array (reply_variant, &size, 1);
+  if (size > reply->cbBuffer)
+    return SEC_E_INSUFFICIENT_MEMORY;
+  if (size > 0)
+    memcpy (reply->pvBuffer, data, size);
+  reply->cbBuffer = size;
+
+  if (!complete)
+    return SEC_I_CONTINUE_NEEDED;
+
+  data = g_variant_get_fixed_array (security_context_variant, &size, 1);
+  if (size == 0 || size > UINT32_MAX)
+    return SEC_E_INTERNAL_ERROR;
+
+  /* WinPR clears the buffer and releases it with free () */
+  security_context->pvBuffer = malloc (size);
+  if (!security_context->pvBuffer)
+    return SEC_E_INSUFFICIENT_MEMORY;
+  memcpy (security_context->pvBuffer, data, size);
+  security_context->cbBuffer = size;
+
+  g_debug ("[RDP] System daemon accepted the Kerberos authentication");
+
+  return SEC_E_OK;
+}
+#endif /* HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK */
+
 static gboolean
 init_rdp_session (GrdSessionRdp  *session_rdp,
                   GError        **error)
@@ -1661,6 +1743,13 @@ init_rdp_session (GrdSessionRdp  *session_rdp,
       freerdp_settings_set_string (rdp_settings, FreeRDP_Username, username);
       freerdp_settings_set_string (rdp_settings, FreeRDP_Password, password);
       freerdp_settings_set_bool (rdp_settings, FreeRDP_RdstlsSecurity, TRUE);
+
+#ifdef HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK
+      g_set_object (&session_rdp->kerberos_handover.proxy,
+                    grd_context_get_rdp_handover_proxy (context));
+      if (session_rdp->kerberos_handover.proxy)
+        peer->SspiKerberosAcceptCallback = rdp_peer_accept_kerberos_token;
+#endif /* HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK */
     }
 
   freerdp_settings_set_uint32 (rdp_settings, FreeRDP_OsMajorType,
@@ -1953,6 +2042,7 @@ grd_session_rdp_stop (GrdSession *session)
 
   unset_rdp_peer_flag (session_rdp, RDP_PEER_ACTIVATED);
   session_rdp->session_should_stop = TRUE;
+  g_cancellable_cancel (session_rdp->kerberos_handover.cancellable);
   SetEvent (session_rdp->stop_event);
 
   if (!has_session_close_queued (session_rdp))
@@ -2202,6 +2292,8 @@ grd_session_rdp_dispose (GObject *object)
   clear_rdp_peer (session_rdp);
 
   g_clear_object (&session_rdp->connection);
+  g_clear_object (&session_rdp->kerberos_handover.cancellable);
+  g_clear_object (&session_rdp->kerberos_handover.proxy);
 
   g_clear_object (&session_rdp->renderer);
 
@@ -2233,6 +2325,7 @@ static void
 grd_session_rdp_init (GrdSessionRdp *session_rdp)
 {
   session_rdp->stop_event = CreateEvent (NULL, TRUE, FALSE, NULL);
+  session_rdp->kerberos_handover.cancellable = g_cancellable_new ();
 
   session_rdp->pressed_keys = g_hash_table_new (NULL, NULL);
   session_rdp->pressed_unicode_keys = g_hash_table_new (NULL, NULL);

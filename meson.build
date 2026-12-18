@@ -107,6 +107,13 @@ cdata.set('HAVE_LIBSYSTEMD', libsystemd_dep.found())
 cdata.set('HAVE_RDP', have_rdp)
 cdata.set('HAVE_VNC', have_vnc)
 
+if have_rdp
+  cdata.set('HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK',
+            cc.has_member('freerdp_peer', 'SspiKerberosAcceptCallback',
+                          prefix: '#include <freerdp/peer.h>',
+                          dependencies: [freerdp_dep, winpr_dep]))
+endif
+
 cdata.set_quoted('GRD_DATA_DIR', grd_datadir)
 cdata.set_quoted('GRD_LIBEXEC_DIR', libexecdir)
 cdata.set_quoted('GRD_CUSTOM_CONF', grd_custom_conf)

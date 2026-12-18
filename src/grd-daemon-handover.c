@@ -689,6 +689,9 @@ on_remote_desktop_rdp_handover_proxy_acquired (GObject      *object,
   stop_watching_handover_objects (daemon_handover);
 
   daemon_handover->remote_desktop_handover = g_steal_pointer (&proxy);
+  grd_context_set_rdp_handover_proxy (
+    grd_daemon_get_context (GRD_DAEMON (daemon_handover)),
+    daemon_handover->remote_desktop_handover);
 
   setup_handover (daemon_handover);
 
@@ -813,6 +816,8 @@ on_gnome_remote_desktop_name_vanished (GDBusConnection *connection,
 
   teardown_handover (daemon_handover);
 
+  grd_context_set_rdp_handover_proxy (
+    grd_daemon_get_context (GRD_DAEMON (daemon_handover)), NULL);
   g_clear_object (&daemon_handover->remote_desktop_handover);
   g_clear_object (&daemon_handover->remote_desktop_dispatcher);
 
@@ -878,6 +883,8 @@ grd_daemon_handover_shutdown (GApplication *app)
 
   g_cancellable_cancel (grd_daemon_get_cancellable (daemon));
 
+  grd_context_set_rdp_handover_proxy (
+    grd_daemon_get_context (GRD_DAEMON (daemon_handover)), NULL);
   g_clear_object (&daemon_handover->remote_desktop_handover);
   g_clear_object (&daemon_handover->remote_desktop_dispatcher);
 

@@ -44,6 +44,8 @@ char *grd_get_session_id_of_sender (GDBusConnection  *connection,
                                     GCancellable     *cancellable,
                                     GError          **error);
 
+gboolean grd_is_greeter_session (const char *session_id);
+
 gboolean grd_is_remote_login (void);
 
 void grd_session_manager_call_logout_sync (void);

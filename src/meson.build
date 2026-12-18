@@ -257,6 +257,13 @@ if have_rdp
     'grd-vk-utils.h',
   ])
 
+  if cdata.get('HAVE_FREERDP_KERBEROS_ACCEPT_CALLBACK')
+    daemon_sources += files([
+      'grd-rdp-kerberos-acceptor.c',
+      'grd-rdp-kerberos-acceptor.h',
+    ])
+  endif
+
   if libsystemd_dep.found()
     daemon_sources += files([
       'grd-daemon-handover.c',

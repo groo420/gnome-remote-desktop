@@ -48,6 +48,8 @@ struct _GrdContext
 
   GrdDBusRemoteDesktopRdpServer *rdp_server_iface;
   GrdDBusRemoteDesktopVncServer *vnc_server_iface;
+
+  GrdDBusRemoteDesktopRdpHandover *rdp_handover_proxy;
 };
 
 G_DEFINE_TYPE (GrdContext, grd_context, G_TYPE_OBJECT)
@@ -76,6 +78,12 @@ grd_context_get_vnc_server_interface (GrdContext *context)
   return context->vnc_server_iface;
 }
 
+GrdDBusRemoteDesktopRdpHandover *
+grd_context_get_rdp_handover_proxy (GrdContext *context)
+{
+  return context->rdp_handover_proxy;
+}
+
 void
 grd_context_set_mutter_remote_desktop_proxy (GrdContext                 *context,
                                              GrdDBusMutterRemoteDesktop *proxy)
@@ -90,6 +98,13 @@ grd_context_set_mutter_screen_cast_proxy (GrdContext              *context,
 {
   g_clear_object (&context->mutter_screen_cast_proxy);
   context->mutter_screen_cast_proxy = proxy;
+}
+
+void
+grd_context_set_rdp_handover_proxy (GrdContext                      *context,
+                                    GrdDBusRemoteDesktopRdpHandover *proxy)
+{
+  g_set_object (&context->rdp_handover_proxy, proxy);
 }
 
 void
@@ -180,6 +195,7 @@ grd_context_finalize (GObject *object)
 
   g_clear_object (&context->mutter_remote_desktop_proxy);
   g_clear_object (&context->mutter_screen_cast_proxy);
+  g_clear_object (&context->rdp_handover_proxy);
   g_clear_pointer (&context->egl_thread, grd_egl_thread_free);
   g_clear_object (&context->settings);
 
